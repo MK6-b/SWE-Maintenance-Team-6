@@ -1,183 +1,168 @@
 import sqlite3
 from datetime import datetime, timedelta
+
 DB = "library.db"
+
+CREATE_BOOKS_TABLE = """
+    CREATE TABLE IF NOT EXISTS books(
+        id INTEGER PRIMARY KEY,
+        title TEXT,
+        author TEXT,
+        total_copies INTEGER NOT NULL DEFAULT 1 CHECK (total_copies >= 1)
+    )
+"""
+
+AVAILABLE_COPIES_SQL = """
+    b.total_copies - (
+        SELECT COUNT(*) FROM loans
+        WHERE book_id = b.id AND returned = 0
+    )
+"""
+
+
+def migrate_books(db):
+    columns = db.execute("PRAGMA table_info(books)")
+    if not any(column[1] == "available" for column in columns):
+        return
+
+    db.execute("ALTER TABLE books RENAME TO books_legacy")
+    db.execute(CREATE_BOOKS_TABLE)
+    db.execute("""
+        INSERT INTO books (id, title, author, total_copies)
+        SELECT id, title, author, 1 FROM books_legacy
+    """)
+    db.execute("DROP TABLE books_legacy")
+
+
 def setup():
     db = sqlite3.connect(DB)
-    c = db.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS members(
-            id TEXT PRIMARY KEY,
-            name TEXT,
-            status TEXT
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS members(
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                status TEXT
+            )
+        """)
+        db.execute(CREATE_BOOKS_TABLE)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS loans(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                member_id TEXT,
+                book_id INTEGER,
+                borrow_date TEXT,
+                due_date TEXT,
+                returned INTEGER
+            )
+        """)
+        migrate_books(db)
+
+        db.executemany(
+            "INSERT OR IGNORE INTO members (id, name, status) VALUES (?, ?, ?)",
+            [("S1", "Ali", "ACTIVE"), ("S2", "Sara", "ACTIVE")],
         )
-    """)
-
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS books(
-            id INTEGER PRIMARY KEY,
-            title TEXT,
-            author TEXT,
-            available INTEGER
+        db.executemany(
+            """INSERT OR IGNORE INTO books (id, title, author, total_copies)
+               VALUES (?, ?, ?, ?)""",
+            [
+                (1, "Clean Code", "Robert Martin", 3),
+                (2, "Refactoring", "Martin Fowler", 1),
+                (3, "Design Patterns", "Gamma et al.", 1),
+            ],
         )
-    """)
-
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS loans(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id TEXT,
-            book_id INTEGER,
-            borrow_date TEXT,
-            due_date TEXT,
-            returned INTEGER
-        )
-    """)
-
-    db.commit()
-
-    c.execute(
-        "INSERT OR IGNORE INTO members VALUES ('S1','Ali','ACTIVE')"
-    )
-
-    c.execute(
-        "INSERT OR IGNORE INTO members VALUES ('S2','Sara','ACTIVE')"
-    )
-
-    c.execute(
-        "INSERT OR IGNORE INTO books VALUES (1,'Clean Code','Robert Martin',1)"
-    )
-
-    c.execute(
-        "INSERT OR IGNORE INTO books VALUES (2,'Refactoring','Martin Fowler',1)"
-    )
-
-    c.execute(
-        "INSERT OR IGNORE INTO books VALUES (3,'Design Patterns','Gamma et al.',1)"
-    )
-
-    db.commit()
     return db
+
+
 def search_books(db, text):
-    c = db.cursor()
-    c.execute(
-        """SELECT id,title,author,available
-           FROM books
-           WHERE title LIKE ? OR author LIKE ?""",
-        ("%" + text + "%", "%" + text + "%")
-    )
+    pattern = "%" + text + "%"
+    rows = db.execute(
+        f"""SELECT b.id, b.title, b.author, {AVAILABLE_COPIES_SQL} AS available_copies
+            FROM books AS b
+            WHERE b.title LIKE ? OR b.author LIKE ?""",
+        (pattern, pattern),
+    ).fetchall()
 
-    rows = c.fetchall()
-
-    for row in rows:
-        print(row[0], row[1], "-", row[2],
-              "Available:", bool(row[3]))
+    for book_id, title, author, available in rows:
+        print(book_id, title, "-", author, "Available copies:", available)
 
     return rows
+
+
 def borrow(db, member_id, book_id):
-    c = db.cursor()
-    c.execute(
-        "SELECT id,status FROM members WHERE id=?",
-        (member_id,)
-    )
+    with db:
+        # Lock writes before checking stock so two checkouts cannot take the last copy.
+        db.execute("BEGIN IMMEDIATE")
+        member = db.execute(
+            "SELECT id, status FROM members WHERE id = ?", (member_id,)
+        ).fetchone()
 
-    member = c.fetchone()
+        if not member:
+            print("Member not found")
+            return False
 
-    if not member:
-        print("Member not found")
-        return False
+        if member[1] != "ACTIVE":
+            print("Member is not active")
+            return False
 
-    if member[1] != "ACTIVE":
-        print("Member is not active")
-        return False
+        book = db.execute(
+            f"SELECT {AVAILABLE_COPIES_SQL} FROM books AS b WHERE b.id = ?",
+            (book_id,),
+        ).fetchone()
+        if not book:
+            print("Book not found")
+            return False
 
-    c.execute(
-        "SELECT available FROM books WHERE id=?",
-        (book_id,)
-    )
+        if book[0] <= 0:
+            print("Book is unavailable")
+            return False
 
-    book = c.fetchone()
+        active_loans = db.execute(
+            "SELECT COUNT(*) FROM loans WHERE member_id = ? AND returned = 0",
+            (member_id,),
+        ).fetchone()[0]
+        if active_loans >= 3:
+            print("Borrowing limit reached")
+            return False
 
-    if not book:
-        print("Book not found")
-        return False
-
-    if book[0] == 0:
-        print("Book is unavailable")
-        return False
-
-    c.execute(
-        """SELECT COUNT(*) FROM loans
-           WHERE member_id=? AND returned=0""",
-        (member_id,)
-    )
-
-    if c.fetchone()[0] >= 3:
-        print("Borrowing limit reached")
-        return False
-
-    today = datetime.now()
-    due = today + timedelta(days=14)
-
-    c.execute(
-        """INSERT INTO loans
-           (member_id,book_id,borrow_date,due_date,returned)
-           VALUES(?,?,?,?,0)""",
-        (
-            member_id,
-            book_id,
-            today.isoformat(),
-            due.isoformat()
+        today = datetime.now()
+        due = today + timedelta(days=14)
+        db.execute(
+            """INSERT INTO loans (member_id, book_id, borrow_date, due_date, returned)
+               VALUES (?, ?, ?, ?, 0)""",
+            (member_id, book_id, today.isoformat(), due.isoformat()),
         )
-    )
-
-    c.execute(
-        "UPDATE books SET available=0 WHERE id=?",
-        (book_id,)
-    )
-
-    db.commit()
 
     print("Book borrowed. Due:", due.date())
-
     return True
+
+
 def return_book(db, member_id, book_id):
-    c = db.cursor()
-    c.execute(
-        """SELECT id,due_date FROM loans
-           WHERE member_id=? AND book_id=? AND returned=0""",
-        (member_id, book_id)
-    )
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        loan = db.execute(
+            """SELECT id, due_date FROM loans
+               WHERE member_id = ? AND book_id = ? AND returned = 0
+               ORDER BY id LIMIT 1""",
+            (member_id, book_id),
+        ).fetchone()
 
-    loan = c.fetchone()
+        if not loan:
+            print("Active loan not found")
+            return False
 
-    if not loan:
-        print("Active loan not found")
-        return False
-
-    loan_id = loan[0]
-    due = datetime.fromisoformat(loan[1])
-    today = datetime.now()
-
-    late = (today - due).days
-    fine = late if late > 0 else 0
-
-    c.execute(
-        "UPDATE loans SET returned=1 WHERE id=?",
-        (loan_id,)
-    )
-
-    c.execute(
-        "UPDATE books SET available=1 WHERE id=?",
-        (book_id,)
-    )
-
-    db.commit()
+        loan_id, due_date = loan
+        due = datetime.fromisoformat(due_date)
+        late = (datetime.now() - due).days
+        fine = late if late > 0 else 0
+        db.execute("UPDATE loans SET returned = 1 WHERE id = ?", (loan_id,))
 
     print("Book returned")
-
     if fine:
         print("Fine:", fine)
-
     return True
+
+
 def main():
     db = setup()
     while True:
@@ -209,6 +194,7 @@ def main():
 
         else:
             print("Invalid choice")
-if name == "main":
+
+
+if __name__ == "__main__":
     main()
-    

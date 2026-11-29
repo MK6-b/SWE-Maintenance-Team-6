@@ -31,7 +31,7 @@ class TestSetup:
         assert cols("members") == [("id", "TEXT", 1), ("name", "TEXT", 0), ("status", "TEXT", 0)]
         assert cols("books") == [
             ("id", "INTEGER", 1), ("title", "TEXT", 0),
-            ("author", "TEXT", 0), ("available", "INTEGER", 0),
+            ("author", "TEXT", 0), ("total_copies", "INTEGER", 0),
         ]
         assert cols("loans") == [
             ("id", "INTEGER", 1), ("member_id", "TEXT", 0), ("book_id", "INTEGER", 0),
@@ -49,7 +49,7 @@ class TestSetup:
 
     def test_seed_books(self, db):
         assert db.execute("SELECT * FROM books ORDER BY id").fetchall() == [
-            (1, "Clean Code", "Robert Martin", 1),
+            (1, "Clean Code", "Robert Martin", 3),
             (2, "Refactoring", "Martin Fowler", 1),
             (3, "Design Patterns", "Gamma et al.", 1),
         ]
@@ -64,7 +64,7 @@ class TestSetup:
         try:
             assert second.execute("SELECT COUNT(*) FROM members").fetchone()[0] == 2
             assert second.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 3
-            assert availability(second, 1) == 0
+            assert availability(second, 1) == 2
             assert len(loans(second)) == 1
         finally:
             second.close()
@@ -80,18 +80,18 @@ class TestSetup:
 class TestSearch:
     def test_match_on_title_case_insensitive(self, db, capsys):
         rows = library.search_books(db, "clean")
-        assert rows == [(1, "Clean Code", "Robert Martin", 1)]
-        assert capsys.readouterr().out == "1 Clean Code - Robert Martin Available: True\n"
+        assert rows == [(1, "Clean Code", "Robert Martin", 3)]
+        assert capsys.readouterr().out == "1 Clean Code - Robert Martin Available copies: 3\n"
 
     def test_match_on_author(self, db, capsys):
         rows = library.search_books(db, "Martin")
         assert rows == [
-            (1, "Clean Code", "Robert Martin", 1),
+            (1, "Clean Code", "Robert Martin", 3),
             (2, "Refactoring", "Martin Fowler", 1),
         ]
         assert capsys.readouterr().out == (
-            "1 Clean Code - Robert Martin Available: True\n"
-            "2 Refactoring - Martin Fowler Available: True\n"
+            "1 Clean Code - Robert Martin Available copies: 3\n"
+            "2 Refactoring - Martin Fowler Available copies: 1\n"
         )
 
     def test_partial_substring(self, db):
@@ -105,11 +105,11 @@ class TestSearch:
         assert capsys.readouterr().out == ""
 
     def test_shows_unavailable_after_borrow(self, db, capsys):
-        library.borrow(db, "S1", 1)
+        library.borrow(db, "S1", 2)
         capsys.readouterr()
-        rows = library.search_books(db, "Clean")
-        assert rows == [(1, "Clean Code", "Robert Martin", 0)]
-        assert capsys.readouterr().out == "1 Clean Code - Robert Martin Available: False\n"
+        rows = library.search_books(db, "Refactoring")
+        assert rows == [(2, "Refactoring", "Martin Fowler", 0)]
+        assert capsys.readouterr().out == "2 Refactoring - Martin Fowler Available copies: 0\n"
 
     @pytest.mark.parametrize("text", ["%", "_"])
     def test_search_wildcards_are_not_escaped(self, db, text):
@@ -141,16 +141,16 @@ class TestBorrowSuccess:
         assert due_date == "2026-11-15T10:00:00"
 
     def test_marks_book_unavailable(self, db):
-        library.borrow(db, "S1", 1)
-        assert availability(db, 1) == 0
-        assert availability(db, 2) == 1
+        library.borrow(db, "S1", 2)
+        assert availability(db, 2) == 0
+        assert availability(db, 3) == 1
 
     def test_changes_are_committed(self, db, db_path):
         library.borrow(db, "S1", 1)
         other = sqlite3.connect(db_path)
         try:
             assert len(loans(other)) == 1
-            assert availability(other, 1) == 0
+            assert availability(other, 1) == 2
         finally:
             other.close()
 
@@ -162,7 +162,7 @@ class TestBorrowRejections:
     def test_unknown_member(self, db, capsys):
         assert library.borrow(db, "NOPE", 1) is False
         assert capsys.readouterr().out == "Member not found\n"
-        assert loans(db) == [] and availability(db, 1) == 1
+        assert loans(db) == [] and availability(db, 1) == 3
 
     def test_member_id_is_case_sensitive(self, db, capsys):
         assert library.borrow(db, "s1", 1) is False
@@ -187,16 +187,16 @@ class TestBorrowRejections:
         assert loans(db) == []
 
     def test_book_already_borrowed_by_someone_else(self, db, capsys):
-        library.borrow(db, "S1", 1)
+        library.borrow(db, "S1", 2)
         capsys.readouterr()
-        assert library.borrow(db, "S2", 1) is False
+        assert library.borrow(db, "S2", 2) is False
         assert capsys.readouterr().out == "Book is unavailable\n"
         assert len(loans(db)) == 1
 
     def test_same_member_cannot_borrow_same_book_twice(self, db, capsys):
-        library.borrow(db, "S1", 1)
+        library.borrow(db, "S1", 2)
         capsys.readouterr()
-        assert library.borrow(db, "S1", 1) is False
+        assert library.borrow(db, "S1", 2) is False
         assert capsys.readouterr().out == "Book is unavailable\n"
 
     def test_fourth_loan_hits_limit(self, db, capsys):
@@ -252,21 +252,6 @@ class TestBorrowCheckOrder:
         assert capsys.readouterr().out == "Book is unavailable\n"
 
 
-class TestBorrowAvailabilityQuirks:
-    def test_borrow_book_with_available_greater_than_one_sets_zero(self, db):
-        """QUIRK Q4: 'available' is a flag, not a count. 2 copies become 0 after one borrow."""
-        add_book(db, 4, available=2)
-        assert library.borrow(db, "S1", 4) is True
-        assert availability(db, 4) == 0
-        assert library.borrow(db, "S2", 4) is False
-
-    def test_borrow_negative_availability_is_treated_as_available(self, db):
-        """QUIRK Q6: only exactly 0 blocks a borrow."""
-        add_book(db, 4, available=-1)
-        assert library.borrow(db, "S1", 4) is True
-        assert availability(db, 4) == 0
-
-
 # =====================================================================
 # return_book()  (lines 142-180)
 # =====================================================================
@@ -283,7 +268,7 @@ class TestReturn:
         assert library.return_book(db, "S1", 1) is True
         assert capsys.readouterr().out == "Book returned\n"
         assert loans(db)[0][4] == 1
-        assert availability(db, 1) == 1
+        assert availability(db, 1) == 3
 
     def test_return_exactly_at_due_time_no_fine(self, db, clock, capsys):
         library.borrow(db, "S1", 1)
@@ -330,7 +315,7 @@ class TestReturn:
         capsys.readouterr()
         assert library.return_book(db, "S2", 1) is False
         assert capsys.readouterr().out == "Active loan not found\n"
-        assert availability(db, 1) == 0
+        assert availability(db, 1) == 2
         assert loans(db)[0][4] == 0
 
     def test_double_return(self, db, capsys):
@@ -345,20 +330,13 @@ class TestReturn:
         library.borrow(db, "S1", 2)
         library.return_book(db, "S1", 1)
         assert [(l[1], l[4]) for l in loans(db)] == [(1, 1), (2, 0)]
-        assert availability(db, 1) == 1 and availability(db, 2) == 0
+        assert availability(db, 1) == 3 and availability(db, 2) == 0
 
     def test_book_can_be_reborrowed_after_return(self, db):
         library.borrow(db, "S1", 1)
         library.return_book(db, "S1", 1)
         assert library.borrow(db, "S2", 1) is True
         assert [(l[0], l[4]) for l in loans(db)] == [("S1", 1), ("S2", 0)]
-
-    def test_return_always_sets_available_to_one(self, db):
-        """QUIRK Q5: return overwrites availability with 1, whatever it was."""
-        add_book(db, 4, available=2)
-        library.borrow(db, "S1", 4)
-        library.return_book(db, "S1", 4)
-        assert availability(db, 4) == 1
 
     def test_return_works_for_now_inactive_member(self, db):
         add_member(db, "S9")
@@ -412,7 +390,7 @@ class TestMain:
 
     def test_search_flow(self, run_main):
         out, _ = run_main("1", "Refactor", "4")
-        assert out == MENU + "2 Refactoring - Martin Fowler Available: True\n" + MENU
+        assert out == MENU + "2 Refactoring - Martin Fowler Available copies: 1\n" + MENU
 
     def test_borrow_then_return_flow(self, run_main, db_path):
         out, _ = run_main("2", "S1", "1", "3", "S1", "1", "4")
@@ -423,7 +401,7 @@ class TestMain:
         )
         check = sqlite3.connect(db_path)
         try:
-            assert availability(check, 1) == 1
+            assert availability(check, 1) == 3
             assert loans(check)[0][4] == 1
         finally:
             check.close()
@@ -447,21 +425,7 @@ class TestMain:
             run_main(choice, "S1", "abc")
 
 
+
 def test_import_does_not_start_cli():
     """With the conftest shim, importing doesn't enter the interactive loop."""
     assert callable(library.main)
-
-
-def test_import_without_name_global_raises_nameerror():
-    """QUIRK Q11: line 212 uses `name` instead of `__name__`, so a plain import fails."""
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    repo = Path(library.__file__).resolve().parent
-    result = subprocess.run(
-        [sys.executable, "-c", "import Library"],
-        cwd=repo, capture_output=True, text=True,
-    )
-    assert result.returncode != 0
-    assert "NameError: name 'name' is not defined" in result.stderr

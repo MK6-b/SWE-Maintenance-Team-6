@@ -65,8 +65,11 @@ def db(db_path, clock):
 
 # ---------- small helpers that read/write the DB directly ----------
 
-def add_book(db, book_id, title="Extra", author="Someone", available=1):
-    db.execute("INSERT INTO books VALUES (?,?,?,?)", (book_id, title, author, available))
+def add_book(db, book_id, title="Extra", author="Someone", copies=1):
+    db.execute(
+        "INSERT INTO books (id, title, author, total_copies) VALUES (?,?,?,?)",
+        (book_id, title, author, copies),
+    )
     db.commit()
 
 
@@ -76,7 +79,13 @@ def add_member(db, member_id, name="Test", status="ACTIVE"):
 
 
 def availability(db, book_id):
-    return db.execute("SELECT available FROM books WHERE id=?", (book_id,)).fetchone()[0]
+    """Copies of a book on the shelf: total copies minus open loans (MR-01)."""
+    return db.execute(
+        """SELECT total_copies - (SELECT COUNT(*) FROM loans
+                                  WHERE book_id = ? AND returned = 0)
+           FROM books WHERE id = ?""",
+        (book_id, book_id),
+    ).fetchone()[0]
 
 
 def loans(db):
