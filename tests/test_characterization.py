@@ -418,12 +418,6 @@ class TestMain:
         out, _ = run_main(" 4", "4")
         assert out == MENU + "Invalid choice\n" + MENU
 
-    @pytest.mark.parametrize("choice", ["2", "3"])
-    def test_main_non_numeric_book_id_crashes(self, run_main, choice):
-        """QUIRK Q9: int(input()) is unguarded; the CLI dies with ValueError."""
-        with pytest.raises(ValueError):
-            run_main(choice, "S1", "abc")
-
 
 
 def test_import_does_not_start_cli():

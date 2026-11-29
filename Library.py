@@ -103,15 +103,19 @@ def main():
             text = input("Search: ")
             search_books(db, text)
 
-        elif choice == "2":
+        elif choice in ("2", "3"):
             member = input("Member ID: ")
-            book = int(input("Book ID: "))
-            borrow(db, member, book)
+            entered_id = input("Book ID: ")
+            try:
+                book = int(entered_id)
+            except ValueError:
+                print("Invalid Book ID. Enter a whole number.")
+                continue
 
-        elif choice == "3":
-            member = input("Member ID: ")
-            book = int(input("Book ID: "))
-            return_book(db, member, book)
+            if choice == "2":
+                borrow(db, member, book)
+            else:
+                return_book(db, member, book)
 
         elif choice == "4":
             db.close()
